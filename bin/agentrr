@@ -1,0 +1,11 @@
+#!/bin/sh
+# Launcher: resolves the shaded jar next to this script (bin/../target/agentrr.jar).
+set -e
+here="$(cd "$(dirname "$0")" && pwd -P)"
+jar="$here/../target/agentrr.jar"
+[ -f "$jar" ] || jar="$here/agentrr.jar"
+if [ ! -f "$jar" ]; then
+  echo "agentrr: jar not found; build with: mvn -q package -DskipTests" >&2
+  exit 1
+fi
+exec java ${AGENTRR_JAVA_OPTS:--XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xshare:auto} -jar "$jar" "$@"
