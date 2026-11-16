@@ -10,7 +10,7 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 agentrr="$root/bin/agentrr"
 [ -f "$root/target/agentrr.jar" ] || (cd "$root" && mvn -q package -DskipTests)
 
-work="$(mktemp -d -t agentrr-demo)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/agentrr-demo.XXXXXX")"
 export AGENTRR_HOME="$work/.agentrr"
 step() { printf '\n\033[1;35m━━ %s\033[0m\n' "$*"; }
 mock_pid=""

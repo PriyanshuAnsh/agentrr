@@ -1,5 +1,7 @@
 # agentrr
 
+[![CI](https://github.com/PriyanshuAnsh/agentrr/actions/workflows/ci.yml/badge.svg)](https://github.com/PriyanshuAnsh/agentrr/actions/workflows/ci.yml)
+
 **Record/replay debugger for AI coding agents.** Like [`rr`](https://rr-project.org/), but for Claude Code, Aider, or your own agent loop.
 
 `agentrr` sits between an agent and the model API. It records every request and streamed response, and it snapshots the workspace at every model turn. With that recording you can:

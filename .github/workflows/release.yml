@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build and test
+        run: mvn -B -ntp verify
+
+      - name: Package
+        run: |
+          mkdir -p dist/agentrr/bin
+          cp target/agentrr.jar dist/agentrr/bin/
+          cp bin/agentrr dist/agentrr/bin/
+          cp README.md dist/agentrr/
+          tar -C dist -czf "agentrr-${GITHUB_REF_NAME}.tar.gz" agentrr
+          cp target/agentrr.jar "agentrr-${GITHUB_REF_NAME}.jar"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "agentrr-${GITHUB_REF_NAME}.tar.gz" "agentrr-${GITHUB_REF_NAME}.jar" \
+            --title "agentrr $GITHUB_REF_NAME" --generate-notes
