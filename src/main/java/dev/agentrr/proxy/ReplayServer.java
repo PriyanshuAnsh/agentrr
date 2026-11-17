@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpExchange;
 import dev.agentrr.core.Event;
 import dev.agentrr.core.JsonDiff;
 import dev.agentrr.core.Normalizer;
+import dev.agentrr.core.PathRewrite;
 import dev.agentrr.core.RequestShape;
 import dev.agentrr.core.Snapshotter;
 import dev.agentrr.core.Store;
@@ -41,12 +42,14 @@ public class ReplayServer extends Recorder {
     private final boolean strict;
     private final OnMiss onMiss;
     private final double speed;
+    private final PathRewrite rewrite;
     private final Map<String, Integer> stats = new LinkedHashMap<>();
     private final List<Miss> misses = Collections.synchronizedList(new ArrayList<>());
 
     public ReplayServer(Store store, String runId, Snapshotter snapshotter, Normalizer normalizer, Upstreams upstreams,
-                        List<Event> source, boolean strict, OnMiss onMiss, double speed) {
+                        List<Event> source, boolean strict, OnMiss onMiss, double speed, PathRewrite rewrite) {
         super(store, runId, snapshotter, normalizer, upstreams);
+        this.rewrite = rewrite;
         this.source = source;
         this.strict = strict;
         this.onMiss = onMiss;
@@ -138,35 +141,40 @@ public class ReplayServer extends Recorder {
         e.status = src.status;
         e.respHeaders = src.respHeaders;
         e.streaming = src.streaming;
-        e.respBody = src.respBody;
-        e.chunks = src.chunks;
         e.error = src.error;
-        byte[] resp = store.objects.get(src.respBody);
+        byte[] recorded = store.objects.get(src.respBody);
+        List<PathRewrite.Segment> segs = rewrite.segments(recorded, src.chunks, src.streaming);
+        int total = 0;
+        for (PathRewrite.Segment s : segs) total += s.bytes().length;
+        if (!rewrite.active()) {
+            e.respBody = src.respBody;
+            e.chunks = src.chunks;
+        } else { // record what was actually served (content-addressed: unchanged bodies dedupe)
+            java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream(total);
+            List<long[]> chunks = new ArrayList<>();
+            for (PathRewrite.Segment s : segs) {
+                all.writeBytes(s.bytes());
+                chunks.add(new long[]{s.atMs(), s.bytes().length});
+            }
+            e.respBody = store.objects.put(all.toByteArray());
+            e.chunks = src.chunks == null || src.chunks.isEmpty() ? src.chunks : chunks;
+        }
         if (src.respHeaders != null) Http.copyResponseHeaders(src.respHeaders, ex.getResponseHeaders());
         ex.getResponseHeaders().set("x-agentrr-replay", e.replay + "; source=" + src.seq);
         boolean noBody = "HEAD".equals(e.method) || e.status == 204 || e.status == 304;
-        ex.sendResponseHeaders(e.status, noBody ? -1 : resp.length == 0 ? -1 : resp.length);
-        if (noBody || resp.length == 0) {
+        ex.sendResponseHeaders(e.status, noBody || total == 0 ? -1 : total);
+        if (noBody || total == 0) {
             e.durationMs = elapsedMs(t0);
             return;
         }
         try (OutputStream os = ex.getResponseBody()) {
-            if (src.chunks == null || src.chunks.isEmpty()) {
-                os.write(resp);
-            } else {
-                int pos = 0;
-                for (long[] c : src.chunks) {
-                    if (speed > 0) {
-                        long due = (long) (c[0] / speed);
-                        long wait = due - elapsedMs(t0);
-                        if (wait > 0) sleep(wait);
-                    }
-                    int len = (int) Math.min(c[1], resp.length - pos);
-                    os.write(resp, pos, len);
-                    os.flush();
-                    pos += len;
+            for (PathRewrite.Segment s : segs) {
+                if (speed > 0) {
+                    long wait = (long) (s.atMs() / speed) - elapsedMs(t0);
+                    if (wait > 0) sleep(wait);
                 }
-                if (pos < resp.length) os.write(resp, pos, resp.length - pos);
+                os.write(s.bytes());
+                os.flush();
             }
         }
         e.durationMs = elapsedMs(t0);

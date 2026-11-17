@@ -4,6 +4,7 @@ import dev.agentrr.Main;
 import dev.agentrr.core.CliException;
 import dev.agentrr.core.Event;
 import dev.agentrr.core.Normalizer;
+import dev.agentrr.core.PathRewrite;
 import dev.agentrr.core.RunMeta;
 import dev.agentrr.core.Snapshotter;
 import dev.agentrr.core.Store;
@@ -30,6 +31,8 @@ public final class ReplayCmd {
             against the recorded model responses. No API key, no cost, same outputs. Tools the
             agent calls still execute for real, so the replay proves (or disproves) that the run
             is reproducible. The replay is recorded as a new run: diff it against the original.
+            Absolute paths into the recorded workspace inside tool calls are rewritten to the
+            replay workdir, so a replay never touches the original project.
 
             Options:
               --workdir <dir>        Where to restore the workspace (default: new temp dir)
@@ -92,9 +95,10 @@ public final class ReplayCmd {
         meta.initialSnapshot = snap.snapshot();
         store.saveMeta(meta);
 
-        Normalizer norm = new Normalizer(ws, Normalizer.loadExtraPatterns(store, a.opts("ignore")));
+        List<Path> wsPaths = src.workspace == null ? List.of(ws) : List.of(ws, Path.of(src.workspace));
+        Normalizer norm = new Normalizer(wsPaths, Normalizer.loadExtraPatterns(store, a.opts("ignore")));
         ReplayServer server = new ReplayServer(store, meta.id, snap, norm, Upstreams.from(src.upstreams),
-                events, a.flag("strict"), onMiss, speed);
+                events, a.flag("strict"), onMiss, speed, PathRewrite.of(src.workspace, ws));
         int port = server.start(a.intOpt("port", 0));
         Map<String, String> env = Upstreams.env(port);
         env.put("AGENTRR_RUN", meta.id);

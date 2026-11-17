@@ -37,23 +37,40 @@ public final class Normalizer {
     private final List<Rule> extra;
 
     public Normalizer(Path workspace, List<String> extraPatterns) {
+        this(List.of(workspace), extraPatterns);
+    }
+
+    /**
+     * @param workspaces every directory that should normalize to {@code <WS>}. A replay passes both
+     *                   its own workdir and the recording's, so paths echoed back verbatim from the
+     *                   recorded responses don't count as divergence.
+     */
+    public Normalizer(List<Path> workspaces, List<String> extraPatterns) {
         Set<String> paths = new LinkedHashSet<>();
-        Path abs = workspace.toAbsolutePath().normalize();
-        paths.add(abs.toString());
-        try {
-            paths.add(abs.toRealPath().toString());
-        } catch (java.io.IOException ignored) {
-            // workspace may not exist yet
-        }
-        // macOS: /var -> /private/var, /tmp -> /private/tmp
-        for (String p : List.copyOf(paths)) {
-            if (p.startsWith("/private/")) paths.add(p.substring("/private".length()));
-        }
+        for (Path w : workspaces) paths.addAll(pathVariants(w));
         List<String> sorted = new ArrayList<>(paths);
         sorted.sort(Comparator.comparingInt(String::length).reversed());
         this.workspacePaths = sorted;
         this.extra = new ArrayList<>();
         for (String p : extraPatterns) extra.add(new Rule(Pattern.compile(p), "<IGNORED>"));
+    }
+
+    /** Spellings of one directory: as given, symlink-resolved, and with/without macOS's /private prefix. */
+    public static Set<String> pathVariants(Path dir) {
+        Set<String> paths = new LinkedHashSet<>();
+        Path abs = dir.toAbsolutePath().normalize();
+        paths.add(abs.toString());
+        try {
+            paths.add(abs.toRealPath().toString());
+        } catch (java.io.IOException ignored) {
+            // directory may not exist (any more)
+        }
+        for (String p : List.copyOf(paths)) { // macOS: /var -> /private/var, /tmp -> /private/tmp
+            if (p.startsWith("/private/")) paths.add(p.substring("/private".length()));
+            else if (p.startsWith("/var/") || p.startsWith("/tmp/")) paths.add("/private" + p);
+        }
+        paths.remove("/");
+        return paths;
     }
 
     /** Loads extra ignore regexes from .agentrr/normalize.txt (one per line, # comments). */

@@ -13,21 +13,25 @@
 
 ```
 $ agentrr bisect buggy --check "python3 test_stats.py"
-Bisecting 20261116-140122-f640 (buggy) · 8 turns → 5 that changed files
-  check start of run     fail (exit 2)  68ms
-  check after turn #4    pass  62ms
+Bisecting 20261116-140122-f640 (buggy) · 8 turns → 5 that changed files · check: python3 test_stats.py
+  check start of run     fail (exit 2)  80ms
+  check end of run       fail (exit 1)  78ms
+  check after turn #2    fail (exit 2)  74ms
+  check after turn #3    fail (exit 2)  75ms
+  check after turn #4    pass  78ms
   (check first passes after turn #4; bisecting from there)
-  check end of run       fail (exit 1)  58ms
-  check after turn #5    fail (exit 1)  54ms
+  check after turn #5    fail (exit 1)  83ms
 
 ✘ First bad turn: #5  (6 checks, last good state: after #4)
-  #5  +782ms  opus-5-5   844→177  $0.0069  write_file(stats.py)
+  #5   +1.8s  opus-5-5           846→177    $0.0069  write_file(stats.py)
              └ M stats.py +4 -1
 
 Change that broke the check:
   M stats.py
     @@ -4,7 +4,10 @@
      def mean(xs):
+         if not xs:
+             raise ValueError("mean of empty list")
     -    return sum(xs) / len(xs)
     +    total = 0.0
     +    for x in xs:
@@ -50,7 +54,7 @@ agentrr turns a run into an artifact you can inspect, replay and bisect, the sam
 Requires Java 21+ and Maven.
 
 ```bash
-mvn -q package            # builds target/agentrr.jar (13 tests)
+mvn -q package            # builds target/agentrr.jar (18 tests)
 export PATH="$PWD/bin:$PATH"
 
 demo/run-demo.sh          # fully offline end-to-end demo (scripted mock API)
@@ -79,7 +83,7 @@ To wire up the agent, agentrr sets `ANTHROPIC_BASE_URL` (and `OPENAI_BASE_URL`) 
 | `ls` | List runs with turns, tokens, cost and exit code. |
 | `show <run> [--turn N] [--json]` | Timeline, or full detail for one turn. |
 | `diff <A> <B>` | Align two runs turn by turn and classify the first divergence, then diff the final workspaces. |
-| `bisect <run> --check <cmd>` | Binary-search the run's workspace states for the first turn where the check fails. |
+| `bisect <run> --check <cmd>` | Binary-search the run's workspace states for the first turn where the check fails, or, if the run took the check from failing to passing, the turn that fixed it. |
 | `checkout <run> <dir> [--turn N\|--final]` | Write out the workspace as it was before any turn. |
 | `view <run> [-o f.html] [--open]` | Self-contained HTML report with no external assets. |
 | `mock --script f.json` | Scripted fake Anthropic API (SSE + JSON) for demos and tests. |
@@ -103,11 +107,12 @@ Run references can be an id, a unique prefix, a run name, `last`, or `last~N`.
 - **Content-addressed snapshots.** Workspace files are stored git-style, with one blob per unique content. A stat cache on `(size, mtime)` means unchanged files are never re-read, so snapshotting on every turn costs about one `stat` per file. It respects `.gitignore` via `git ls-files` and otherwise skips `node_modules`, `target`, `.venv` and similar dirs.
 - **Turn attribution.** The snapshot taken when turn *N+1* is requested, minus the snapshot at turn *N*, gives the file changes caused by turn *N*'s tool calls.
 - **Request normalization.** Match keys hash a canonical (key-sorted) body after removing per-session fields (`metadata`, `user`) and replacing the workspace path, UUIDs, dates, times and temp paths. This lets a replay in `/tmp/agentrr-replay-x` match a recording made in `~/code/app`. You can add your own regexes with `--ignore` or `.agentrr/normalize.txt`.
+- **Replays stay in their sandbox.** Agents like Claude Code put absolute paths in tool calls (`Edit(/home/me/app/x.py)`). Served verbatim, those would make a replay edit the original project. agentrr rewrites the recorded workspace path to the replay workdir inside tool inputs. In SSE streams a path is split across many `input_json_delta` fragments, so the fragments of each tool call are coalesced first. Prose and signed thinking blocks are served unchanged.
 - **Matching ladder for replay.** `exact` (normalized body) → `fuzzy` (same endpoint, model and conversation depth; absorbs drift like a system prompt that embeds `git status`) → `live` or `miss`. On a miss the agent gets an error that points at the first differing JSON path, e.g. `diverged from recorded #7 at $.messages[12].content[0].content`.
 - **Divergence classification** (`diff`):
   - *same request, different response*: the model sampled differently, or a different model or version answered.
   - *different request after identical responses*: the environment changed (tool output, files, timestamps).
-- **Bisect over states, not model calls.** Only turns that changed files become states. Each state is materialized incrementally (only the deltas are applied) into a scratch dir. If tests are written mid-run, bisect scans forward to the first passing state. Exit code 125 means skip, as in `git bisect`.
+- **Bisect over states, not model calls.** Only turns that changed files become states. Each state is materialized incrementally (only the deltas are applied) into a scratch dir. Rewritten files get strictly increasing mtimes, so mtime-keyed caches (`.pyc`, make, incremental compilers) never reuse output from the previous state. Pass→fail finds the culprit; fail→pass finds the fix. If tests are written mid-run, bisect scans forward to the first passing state. Exit code 125 means skip, as in `git bisect`.
 - **Myers O(ND) diff** is implemented from scratch for file and response diffs.
 
 ## Security
@@ -132,6 +137,7 @@ Models with no price show `—` instead of a guess.
 - Tools still execute for real during replay. Commands with side effects outside the workspace (network calls, databases) will run again.
 - Snapshots cover the workspace only. Files over 8 MB are skipped and listed in the tree.
 - OpenAI Chat Completions is parsed for the timeline. The Responses API is recorded and replayed but only partly summarized.
+- Tool-path rewriting covers Anthropic responses (streamed and not) and non-streamed OpenAI responses. Streamed OpenAI tool calls are served verbatim.
 
 ## Project layout
 

@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.agentrr.core.Event;
 import dev.agentrr.core.Json;
 import dev.agentrr.core.Normalizer;
+import dev.agentrr.core.PathRewrite;
 import dev.agentrr.core.RunMeta;
 import dev.agentrr.core.Snapshotter;
 import dev.agentrr.core.Store;
@@ -148,6 +149,10 @@ class EndToEndTest {
     record ReplayResult(RunMeta meta, ReplayServer server, Exception agentError) {}
 
     ReplayResult replay(RunMeta src, String task, String system, boolean strict) throws Exception {
+        return replay(src, task, system, strict, false);
+    }
+
+    ReplayResult replay(RunMeta src, String task, String system, boolean strict, boolean stream) throws Exception {
         Path ws = Files.createDirectories(tmp.resolve("replay-" + System.nanoTime()));
         Snapshotter.materialize(store.objects, Tree.load(store.objects, src.initialSnapshot), ws, null);
         RunMeta meta = new RunMeta();
@@ -157,12 +162,13 @@ class EndToEndTest {
         meta.workspace = ws.toString();
         Snapshotter snap = new Snapshotter(ws, store.objects);
         meta.initialSnapshot = snap.snapshot();
-        ReplayServer server = new ReplayServer(store, meta.id, snap, new Normalizer(ws, List.of()),
-                Upstreams.from(src.upstreams), store.loadEvents(src.id), strict, ReplayServer.OnMiss.ERROR, 0);
+        ReplayServer server = new ReplayServer(store, meta.id, snap, new Normalizer(List.of(ws, Path.of(src.workspace)), List.of()),
+                Upstreams.from(src.upstreams), store.loadEvents(src.id), strict, ReplayServer.OnMiss.ERROR, 0,
+                PathRewrite.of(src.workspace, ws));
         int port = server.start(0);
         Exception err = null;
         try {
-            runAgent(port, ws, task, system.replace("%WS%", ws.toString()), false);
+            runAgent(port, ws, task, system.replace("%WS%", ws.toString()), stream);
         } catch (IllegalStateException e) {
             err = e;
         } finally {
@@ -228,6 +234,31 @@ class EndToEndTest {
     }
 
     @Test
+    void replayRetargetsAbsoluteToolPathsAndNeverTouchesTheOriginal() throws Exception {
+        Path ws = Files.createDirectories(tmp.resolve("ws"));
+        // Like Claude Code: tool inputs carry absolute paths into the workspace (streamed in fragments).
+        String script = """
+                {"turns": [
+                  {"text": "Writing.", "tools": [{"name": "write_file", "input": {"path": "%s/out/state.txt", "content": "v1\\n"}}]},
+                  {"text": "Done."}
+                ]}""".formatted(ws);
+        mock.stop();
+        mock = new MockAnthropic(Json.parse(script), 0);
+        mockPort = mock.start(0);
+        RunMeta src = record(ws, "go", "work in %WS%", true);
+        Path original = ws.resolve("out/state.txt");
+        assertEquals("v1\n", Files.readString(original));
+        Files.writeString(original, "untouched\n");
+        mock.stop();
+
+        ReplayResult r = replay(src, "go", "work in %WS%", true, true);
+        assertEquals(null, r.agentError());
+        assertEquals(2, r.meta().replayStats.get("exact"));
+        assertEquals("untouched\n", Files.readString(original), "replay must not write into the recorded workspace");
+        assertEquals(src.finalSnapshot, r.meta().finalSnapshot, "replay must write into its own workdir");
+    }
+
+    @Test
     void bisectFindsTheTurnThatBrokeTheCheck() throws Exception {
         Path ws = Files.createDirectories(tmp.resolve("ws"));
         RunMeta src = record(ws, "do the thing", "sys", false);
@@ -244,6 +275,15 @@ class EndToEndTest {
             }
             assertEquals(1, code, "bisect exits 1 when it finds a culprit");
             assertTrue(buf.toString().contains("First bad turn: #3"), buf.toString());
+            buf.reset();
+            System.setOut(new java.io.PrintStream(buf, true));
+            try { // the same run read the other way round: which turn made "bad" appear?
+                code = Main.run(new String[]{"bisect", src.id, "--check", "grep -q bad state.txt"});
+            } finally {
+                System.setOut(orig);
+            }
+            assertEquals(0, code, "a fix is not a failure");
+            assertTrue(buf.toString().contains("First fixing turn: #3"), buf.toString());
             code = Main.run(new String[]{"diff", src.id, src.id});
             assertEquals(0, code, "a run is equivalent to itself");
             Path html = tmp.resolve("r.html");

@@ -20,15 +20,18 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * git-bisect over an agent run's workspace states. Each model turn that changed files yields
- * a state; we binary-search for the first state where the check command fails. No model calls
+ * a state; we binary-search for the first state where the check result flips (pass→fail finds
+ * the culprit, fail→pass finds the fix). No model calls
  * are made: states are materialized from snapshots, so a 200-turn run needs ~8 checks.
  */
 public final class BisectCmd {
     static final String HELP = """
             Usage: agentrr bisect <run> --check "<shell command>" [options]
 
-            Finds the first model turn after which the check fails (exit != 0). Exit 125 = skip
+            Finds the first model turn after which the check fails (exit != 0). If the run instead
+            takes the check from failing to passing, finds the turn that fixed it. Exit 125 = skip
             this state (like git bisect). Each state is materialized in a scratch directory.
+            Exit status: 1 culprit found, 0 fix found or nothing broke, 2 check never passes.
 
             Options:
               --check <cmd>      Run via 'sh -c' inside the materialized workspace (required)
@@ -81,20 +84,51 @@ public final class BisectCmd {
         Checker checker = new Checker(store, scratch, Path.of(meta.workspace), a.opts("link"), check,
                 a.intOpt("timeout", 300), a.flag("verbose"));
         try {
-            int lo = findGood(states, checker, a.opt("good") == null ? -1 : a.intOpt("good", 0));
-            if (lo < 0) {
-                System.out.println(Ui.yellow("The check never passes in this run — nothing to bisect."));
-                checker.printTail();
-                return 2;
-            }
-            Result last = checker.test(states.getLast(), "end of run");
-            if (last == Result.PASS) {
-                System.out.println(Ui.green("Check passes at the end of the run — this run didn't break it."));
-                return 0;
-            }
-            if (last == Result.SKIP) throw new CliException("check skipped (exit 125) on the final state; can't bisect");
-
             int hi = states.size() - 1;
+            int lo;
+            boolean fix = false; // searching for the turn that made the check pass
+            if (a.opt("good") != null) {
+                lo = findGood(states, checker, a.intOpt("good", 0));
+                Result last = checker.test(states.getLast(), "end of run");
+                if (last == Result.PASS) {
+                    System.out.println(Ui.green("Check passes at the end of the run — this run didn't break it."));
+                    return 0;
+                }
+                if (last == Result.SKIP) throw new CliException("check skipped (exit 125) on the final state; can't bisect");
+            } else {
+                Result first = checker.test(states.getFirst(), "start of run");
+                if (hi == 0) {
+                    System.out.println(Ui.yellow("The run changed no files — nothing to bisect."));
+                    return first == Result.PASS ? 0 : 2;
+                }
+                Result last = checker.test(states.getLast(), "end of run");
+                if (last == Result.SKIP) throw new CliException("check skipped (exit 125) on the final state; can't bisect");
+                if (first == Result.PASS && last == Result.PASS) {
+                    System.out.println(Ui.green("Check passes at the start and the end — this run didn't break it."));
+                    return 0;
+                }
+                if (first == Result.FAIL && last == Result.PASS) {
+                    fix = true;
+                    lo = 0;
+                    System.out.println(Ui.dim("  (check goes from fail to pass: finding the turn that fixed it)"));
+                } else if (first == Result.PASS) {
+                    lo = 0;
+                } else { // fails at both ends: tests may appear mid-run; find the first passing state
+                    lo = -1;
+                    for (int i = 1; i < hi && lo < 0; i++) {
+                        if (checker.test(states.get(i), label(states.get(i))) == Result.PASS) lo = i;
+                    }
+                    if (lo < 0) {
+                        System.out.println(Ui.yellow("The check never passes in this run — nothing to bisect."));
+                        checker.printTail();
+                        return 2;
+                    }
+                    System.out.println(Ui.dim("  (check first passes " + label(states.get(lo)) + "; bisecting from there)"));
+                }
+            }
+
+            // Invariant: states[lo] has the "before" result, states[hi] the "after" result.
+            Result after = fix ? Result.PASS : Result.FAIL;
             Set<Integer> skipped = new HashSet<>();
             while (true) {
                 List<Integer> candidates = new ArrayList<>();
@@ -104,62 +138,55 @@ public final class BisectCmd {
                 int pick = candidates.stream().min(Comparator.comparingInt(i -> Math.abs(i - mid))).orElseThrow();
                 State s = states.get(pick);
                 Result r = checker.test(s, "after turn #" + s.afterTurn());
-                if (r == Result.PASS) lo = pick;
-                else if (r == Result.FAIL) hi = pick;
-                else skipped.add(pick);
+                if (r == Result.SKIP) skipped.add(pick);
+                else if (r == after) hi = pick;
+                else lo = pick;
             }
 
             System.out.println();
-            State bad = states.get(hi), good = states.get(lo);
-            boolean ambiguous = hi - lo > 1;
-            if (ambiguous) {
-                System.out.println(Ui.yellow("Culprit is one of turns #" + (good.afterTurn() + 1) + "–#" + bad.afterTurn()
-                        + " (states in between were skipped)."));
+            State culprit = states.get(hi), before = states.get(lo);
+            String beforeLabel = before.afterTurn() == 0 ? "start" : "after #" + before.afterTurn();
+            if (hi - lo > 1) {
+                System.out.println(Ui.yellow((fix ? "Fix" : "Culprit") + " is one of turns #" + (before.afterTurn() + 1)
+                        + "–#" + culprit.afterTurn() + " (states in between were skipped)."));
+            } else if (fix) {
+                System.out.println(Ui.green(Ui.bold("✔ First fixing turn: #" + culprit.afterTurn())) + Ui.dim("  ("
+                        + checker.count + " checks, last failing state: " + beforeLabel + ")"));
             } else {
-                System.out.println(Ui.red(Ui.bold("✘ First bad turn: #" + bad.afterTurn())) + Ui.dim("  ("
-                        + checker.count + " checks, last good state: " + (good.afterTurn() == 0 ? "start" : "after #" + good.afterTurn()) + ")"));
+                System.out.println(Ui.red(Ui.bold("✘ First bad turn: #" + culprit.afterTurn())) + Ui.dim("  ("
+                        + checker.count + " checks, last good state: " + beforeLabel + ")"));
             }
-            for (int t = good.afterTurn() + 1; t <= bad.afterTurn(); t++) {
+            for (int t = before.afterTurn() + 1; t <= culprit.afterTurn(); t++) {
                 Timeline.Step s = steps.get(t - 1);
-                if (!s.changes().isEmpty() || t == bad.afterTurn()) System.out.println(ShowCmd.line(store, s));
+                if (!s.changes().isEmpty() || t == culprit.afterTurn()) System.out.println(ShowCmd.line(store, s));
             }
-            List<Tree.Change> introduced = Tree.diff(Tree.load(store.objects, good.tree()), Tree.load(store.objects, bad.tree()));
+            List<Tree.Change> changed = Tree.diff(Tree.load(store.objects, before.tree()), Tree.load(store.objects, culprit.tree()));
             System.out.println();
-            System.out.println(Ui.bold("Change that broke the check:"));
-            for (Tree.Change c : introduced) {
+            System.out.println(Ui.bold(fix ? "Change that fixed the check:" : "Change that broke the check:"));
+            for (Tree.Change c : changed) {
                 System.out.println(Ui.bold("  " + c.type() + " " + c.path()));
                 System.out.println(Ui.indent(Ui.colorDiff(Ui.truncate(Timeline.fileDiff(store.objects, c).stripTrailing(), 40)), "    "));
             }
             System.out.println();
-            System.out.println(Ui.bold("Check output at the bad state:"));
-            checker.test(bad, null);
+            System.out.println(Ui.bold(fix ? "Check output at the fixed state:" : "Check output at the bad state:"));
+            checker.test(culprit, null);
             checker.printTail();
-            System.out.println(Ui.dim("\nNext: agentrr show " + meta.id + " --turn " + bad.afterTurn()
+            System.out.println(Ui.dim("\nNext: agentrr show " + meta.id + " --turn " + culprit.afterTurn()
                     + "   (what the model saw and why it made this change)"));
-            return 1;
+            return fix ? 0 : 1;
         } finally {
             if (!a.flag("keep")) deleteTree(scratch);
             else System.out.println(Ui.dim("scratch dir kept: " + scratch));
         }
     }
 
-    /** Index of a passing state to bisect from, or -1. */
+    /** Index of the state named by --good; it must pass. */
     static int findGood(List<State> states, Checker checker, int goodTurn) {
-        if (goodTurn >= 0) {
-            int idx = 0;
-            for (int i = 0; i < states.size(); i++) if (states.get(i).afterTurn() <= goodTurn) idx = i;
-            Result r = checker.test(states.get(idx), label(states.get(idx)));
-            if (r != Result.PASS) throw new CliException("--good " + goodTurn + " state does not pass the check");
-            return idx;
-        }
-        for (int i = 0; i < states.size() - 1; i++) {
-            Result r = checker.test(states.get(i), label(states.get(i)));
-            if (r == Result.PASS) {
-                if (i > 0) System.out.println(Ui.dim("  (check first passes " + label(states.get(i)) + "; bisecting from there)"));
-                return i;
-            }
-        }
-        return -1;
+        int idx = 0;
+        for (int i = 0; i < states.size(); i++) if (states.get(i).afterTurn() <= goodTurn) idx = i;
+        Result r = checker.test(states.get(idx), label(states.get(idx)));
+        if (r != Result.PASS) throw new CliException("--good " + goodTurn + " state does not pass the check");
+        return idx;
     }
 
     static String label(State s) {
@@ -177,6 +204,7 @@ public final class BisectCmd {
         Tree current;
         int count;
         Path log;
+        long stamp;
 
         Checker(Store store, Path dir, Path origin, List<String> links, String cmd, int timeoutSec, boolean verbose) {
             this.store = store;
@@ -190,8 +218,10 @@ public final class BisectCmd {
 
         Result test(State s, String label) {
             Tree target = Tree.load(store.objects, s.tree());
+            List<Tree.Change> changed = current == null ? List.of() : Tree.diff(current, target);
             Snapshotter.materialize(store.objects, target, dir, current);
             current = target;
+            bumpMtimes(changed);
             linkDeps();
             long t0 = System.nanoTime();
             int code;
@@ -226,6 +256,29 @@ public final class BisectCmd {
                         + Ui.dim("  " + Ui.duration((System.nanoTime() - t0) / 1_000_000)));
             }
             return r;
+        }
+
+        /**
+         * Files rewritten for this state get an mtime strictly after the previous check. Caches
+         * keyed on (mtime seconds, size), such as Python's .pyc, make, or incremental compilers,
+         * would otherwise reuse output built from the previous state when an edit keeps the size
+         * (a - b → a + b) and two checks land in the same second.
+         */
+        void bumpMtimes(List<Tree.Change> changed) {
+            if (stamp == 0 || changed.isEmpty()) { // first state: everything was just written "now"
+                stamp = Math.max(stamp, System.currentTimeMillis());
+                return;
+            }
+            stamp = Math.max(System.currentTimeMillis(), stamp + 2000);
+            java.nio.file.attribute.FileTime t = java.nio.file.attribute.FileTime.fromMillis(stamp);
+            for (Tree.Change c : changed) {
+                Path f = dir.resolve(c.path());
+                try {
+                    if (Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) Files.setLastModifiedTime(f, t);
+                } catch (IOException ignored) {
+                    // best effort
+                }
+            }
         }
 
         void linkDeps() {
